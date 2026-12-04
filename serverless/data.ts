@@ -277,6 +277,38 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         );
         return send(res, 201, { id: r.rows[0].id });
       }
+      if (action === "admin-character-delete") {
+        if (!ctx.isAdmin) return send(res, 403, { error: "Réservé à l'administration." });
+        if (!body.characterId) return bad(res, "Personnage invalide.");
+        const client = await databasePool.connect();
+        try {
+          await client.query("BEGIN");
+          const character = await client.query("SELECT id FROM characters WHERE id=$1 FOR UPDATE", [body.characterId]);
+          if (!character.rowCount) {
+            await client.query("ROLLBACK");
+            return send(res, 404, { error: "Personnage introuvable." });
+          }
+          const conversations = await client.query(
+            "SELECT DISTINCT conversation_id FROM conversation_members WHERE character_id=$1",
+            [body.characterId],
+          );
+          await client.query("DELETE FROM media_assets WHERE character_id=$1", [body.characterId]);
+          await client.query("DELETE FROM characters WHERE id=$1", [body.characterId]);
+          if (conversations.rowCount) {
+            await client.query(
+              "DELETE FROM conversations c WHERE c.id=ANY($1::uuid[]) AND NOT EXISTS (SELECT 1 FROM conversation_members cm WHERE cm.conversation_id=c.id)",
+              [conversations.rows.map((row: { conversation_id: string }) => row.conversation_id)],
+            );
+          }
+          await client.query("COMMIT");
+          return send(res, 200, { ok: true });
+        } catch (error) {
+          await client.query("ROLLBACK");
+          throw error;
+        } finally {
+          client.release();
+        }
+      }
       if (action === "admin-article") {
         if (!ctx.isAdmin) return send(res, 403, { error: "Réservé à l'administration." });
         if (!body.title || !body.body) return bad(res, "Titre et contenu requis.");
