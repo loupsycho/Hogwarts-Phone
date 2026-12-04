@@ -93,7 +93,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       if (action === "admin") {
         if (!ctx.isAdmin) return send(res, 403, { error: "Réservé à l'administration." });
         const [players, chars, articles, events, pendingPlayers, gazetteUnread] = await Promise.all([
-          databasePool.query("SELECT id,discord_user_id,discord_username,discord_avatar_url,account_status,created_at FROM app_users ORDER BY created_at DESC"),
+          databasePool.query("SELECT id,discord_user_id,discord_username,discord_avatar_url,account_status,created_at FROM app_users WHERE account_status <> 'rejected' ORDER BY created_at DESC"),
           databasePool.query("SELECT c.*,u.discord_username FROM characters c JOIN app_users u ON u.id=c.owner_user_id ORDER BY c.created_at DESC"),
           databasePool.query("SELECT id,title,category,publication_status,created_at FROM gazette_articles ORDER BY created_at DESC"),
           databasePool.query("SELECT id,title,starts_at,visibility FROM agenda_events ORDER BY starts_at DESC LIMIT 30"),
@@ -227,7 +227,38 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       if (action === "admin-player-status") {
         if (!ctx.isAdmin) return send(res, 403, { error: "Réservé à l'administration." });
         if (!body.userId || !["pending","approved","rejected","suspended"].includes(body.status)) return bad(res, "Statut invalide.");
-        await databasePool.query("UPDATE app_users SET account_status=$1,updated_at=now() WHERE id=$2", [body.status,body.userId]);
+        if (body.status === "rejected") {
+          const client = await databasePool.connect();
+          try {
+            await client.query("BEGIN");
+            const player = await client.query("SELECT id FROM app_users WHERE id=$1 FOR UPDATE", [body.userId]);
+            if (!player.rowCount) {
+              await client.query("ROLLBACK");
+              return send(res, 404, { error: "Compte joueur introuvable." });
+            }
+            const conversations = await client.query(
+              "SELECT DISTINCT conversation_id FROM conversation_members WHERE character_id IN (SELECT id FROM characters WHERE owner_user_id=$1)",
+              [body.userId],
+            );
+            await client.query("DELETE FROM characters WHERE owner_user_id=$1", [body.userId]);
+            await client.query("DELETE FROM media_assets WHERE owner_user_id=$1", [body.userId]);
+            if (conversations.rowCount) {
+              await client.query(
+                "DELETE FROM conversations c WHERE c.id=ANY($1::uuid[]) AND NOT EXISTS (SELECT 1 FROM conversation_members cm WHERE cm.conversation_id=c.id)",
+                [conversations.rows.map((row: { conversation_id: string }) => row.conversation_id)],
+              );
+            }
+            await client.query("UPDATE app_users SET account_status='rejected',updated_at=now() WHERE id=$1", [body.userId]);
+            await client.query("COMMIT");
+          } catch (error) {
+            await client.query("ROLLBACK");
+            throw error;
+          } finally {
+            client.release();
+          }
+        } else {
+          await databasePool.query("UPDATE app_users SET account_status=$1,updated_at=now() WHERE id=$2", [body.status,body.userId]);
+        }
         return send(res, 200, { ok: true });
       }
       if (action === "admin-character") {
@@ -238,6 +269,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         if (!student && (!Number.isInteger(age) || age < 18 || age > 300)) return bad(res, "L'âge de l'employé doit être compris entre 18 et 300 ans.");
         if (student && !["Gryffindor","Slytherin","Ravenclaw","Hufflepuff"].includes(body.house)) return bad(res, "Choisis une maison.");
         const courses = Array.isArray(body.optionalCourses) ? body.optionalCourses.map(String) : [];
+        const owner = await databasePool.query("SELECT id FROM app_users WHERE id=$1 AND account_status='approved'", [body.ownerUserId]);
+        if (!owner.rowCount) return bad(res, "Ce compte joueur n'est pas accepté.");
         const r = await databasePool.query(
           "INSERT INTO characters(owner_user_id,first_name,last_name,character_type,house,role_title,age,character_kind,quidditch_position,optional_courses,important_role,house_responsibility) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id",
           [body.ownerUserId,body.firstName,body.lastName,body.characterType,student?body.house:null,student?null:(body.roleTitle||"Autre"),age,body.characterKind,student?(body.quidditchPosition||"Pas de Quidditch"):null,student?courses:[],student?(body.importantRole||"Aucun"):null,student?null:(body.houseResponsibility||"Non")]
